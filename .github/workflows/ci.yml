@@ -1,0 +1,156 @@
+name: Flipkart Selenium CI
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+  schedule:
+    # Nightly regression at 00:30 UTC
+    - cron: '30 0 * * *'
+  workflow_dispatch:
+    inputs:
+      browser:
+        description: 'Browser to run tests on'
+        required: false
+        default: 'chrome'
+        type: choice
+        options: [ chrome, firefox ]
+      suite:
+        description: 'Test suite marker to run (leave blank = all)'
+        required: false
+        default: ''
+        type: choice
+        options: [ '', smoke, regression, sanity, home, search, product, cart, login, navigation ]
+
+jobs:
+  selenium-tests:
+    name: Run Tests – ${{ github.event.inputs.browser || 'chrome' }} | ${{ github.event.inputs.suite || 'all' }}
+    runs-on: ubuntu-latest
+
+    steps:
+
+      # ── 1. Checkout ──────────────────────────────────────────────────────────
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      # ── 2. Python 3.11 ───────────────────────────────────────────────────────
+      - name: Set Up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      # ── 3. Install Chrome ────────────────────────────────────────────────────
+      - name: Install Google Chrome (stable)
+        run: |
+          wget -q -O - https://dl.google.com/linux/linux_signing_key.pub \
+            | sudo apt-key add -
+          echo "deb [arch=amd64] http://dl.google.com/linux/chrome/deb/ stable main" \
+            | sudo tee /etc/apt/sources.list.d/google-chrome.list
+          sudo apt-get update -qq
+          sudo apt-get install -y google-chrome-stable
+          google-chrome --version
+
+      # ── 4. Install Python dependencies ───────────────────────────────────────
+      - name: Install Python Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          echo "✅ Dependencies installed"
+
+      # ── 5. Prepare output directories ────────────────────────────────────────
+      - name: Prepare Output Directories
+        run: |
+          mkdir -p reports/screenshots
+          mkdir -p reports/allure-results
+          mkdir -p logs
+          echo "✅ Directories ready"
+
+      # ── 6. Run pytest ────────────────────────────────────────────────────────
+      - name: Run Selenium Tests
+        env:
+          BROWSER: ${{ github.event.inputs.browser || 'chrome' }}
+          HEADLESS: 'true'
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          MARKER="${{ github.event.inputs.suite }}"
+          if [ -n "$MARKER" ]; then
+            MARKER_FLAG="-m $MARKER"
+          else
+            MARKER_FLAG=""
+          fi
+
+          python -m pytest tests/ \
+            $MARKER_FLAG \
+            --html=reports/flipkart_report.html \
+            --self-contained-html \
+            --alluredir=reports/allure-results \
+            --clean-alluredir \
+            -v \
+            --tb=short \
+            --reruns=1 \
+            --reruns-delay=2 \
+            -p no:warnings \
+            || true
+
+      # ── 7. Upload pytest HTML Report ─────────────────────────────────────────
+      - name: Upload HTML Report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Flipkart-HTML-Report-${{ github.run_number }}
+          path: reports/flipkart_report.html
+          retention-days: 15
+
+      # ── 8. Upload Allure Results ──────────────────────────────────────────────
+      - name: Upload Allure Results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Flipkart-Allure-Results-${{ github.run_number }}
+          path: reports/allure-results/
+          retention-days: 15
+
+      # ── 9. Upload Screenshots ────────────────────────────────────────────────
+      - name: Upload Failure Screenshots
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Flipkart-Screenshots-${{ github.run_number }}
+          path: reports/screenshots/
+          retention-days: 10
+
+      # ── 10. Upload Logs ──────────────────────────────────────────────────────
+      - name: Upload Logs
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Flipkart-Logs-${{ github.run_number }}
+          path: logs/
+          retention-days: 7
+
+      # ── 11. Generate & Deploy Allure Report (main branch only) ───────────────
+      - name: Load test report history
+        uses: actions/checkout@v4
+        if: github.ref == 'refs/heads/main' && always()
+        continue-on-error: true
+        with:
+          ref: gh-pages
+          path: gh-pages
+
+      - name: Build Allure Report
+        uses: simple-elf/allure-report-action@master
+        if: always()
+        with:
+          allure_results: reports/allure-results
+          allure_history: allure-history
+          keep_reports: 20
+
+      - name: Publish Allure Report to GitHub Pages
+        uses: peaceiris/actions-gh-pages@v3
+        if: github.ref == 'refs/heads/main' && always()
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_branch: gh-pages
+          publish_dir: allure-history
